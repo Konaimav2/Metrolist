@@ -163,6 +163,21 @@ private fun interface GtkTask : Callback {
     fun invoke(data: Pointer?): Int
 }
 
+// A named class, not a SAM lambda: JNA reads Callback.OPTIONS and friends reflectively through the
+// callback's own class, and Native Image cannot register a generated lambda class.
+private class GtkTaskImpl(
+    private val block: () -> Unit,
+) : GtkTask {
+    override fun invoke(data: Pointer?): Int {
+        try {
+            block()
+        } finally {
+            gtkTasks.remove(this)
+        }
+        return 0
+    }
+}
+
 @Suppress("FunctionName")
 private interface GLib : Library {
     fun g_idle_add_full(
@@ -177,16 +192,7 @@ private val gtkTasks = ConcurrentHashMap.newKeySet<GtkTask>()
 private val glib by lazy { Native.load("glib-2.0", GLib::class.java) }
 
 private fun dispatchToGtk(block: () -> Unit) {
-    lateinit var callback: GtkTask
-    callback =
-        GtkTask {
-            try {
-                block()
-            } finally {
-                gtkTasks.remove(callback)
-            }
-            0
-        }
+    val callback = GtkTaskImpl(block)
     gtkTasks.add(callback)
     glib.g_idle_add_full(0, callback, null, null)
 }
