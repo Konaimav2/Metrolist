@@ -127,6 +127,22 @@ private object LinuxSecretServiceWriter {
         )
     }
 
+    // A named class, not a SAM lambda. JNA reads Callback.OPTIONS reflectively through the callback's
+    // own class, and Native Image cannot register a generated lambda class, so the lambda form fails
+    // with MissingReflectionRegistrationError on Linux.
+    private class BackendResultCallback : BackendCallback {
+        var result: Pointer? = null
+            private set
+
+        override fun invoke(
+            source: Pointer?,
+            value: Pointer,
+            userData: Pointer?,
+        ) {
+            result = LinuxSecretServiceWriter.gobject.g_object_ref(value)
+        }
+    }
+
     private interface Secret : Library {
         fun secret_backend_get(
             flags: Int,
@@ -492,17 +508,16 @@ private object LinuxSecretServiceWriter {
         // Portal version discovery inside secret_backend_get ignores GCancellable.
         val error = PointerByReference()
         val context = glib.g_main_context_new()
-        var result: Pointer? = null
-        val callback = BackendCallback { _, value, _ -> result = gobject.g_object_ref(value) }
+        val callback = BackendResultCallback()
         glib.g_main_context_push_thread_default(context)
         try {
             secret.secret_backend_get(0, cancellable, callback, null)
-            while (result == null) glib.g_main_context_iteration(context, 1)
+            while (callback.result == null) glib.g_main_context_iteration(context, 1)
             // Keep libsecret's cached backend alive across retries after a service failure.
-            return secret.secret_backend_get_finish(requireNotNull(result), error)
+            return secret.secret_backend_get_finish(requireNotNull(callback.result), error)
         } finally {
             Reference.reachabilityFence(callback)
-            result?.let(gobject::g_object_unref)
+            callback.result?.let(gobject::g_object_unref)
             glib.g_main_context_pop_thread_default(context)
             glib.g_main_context_unref(context)
             error.value?.let(glib::g_error_free)
