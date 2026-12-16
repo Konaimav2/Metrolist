@@ -4,6 +4,7 @@ import com.metrolist.innertubex.models.YouTubeClient
 import com.metrolist.shared.auth.YouTubeSyncState
 import com.metrolist.shared.db.MusicDatabase
 import com.metrolist.shared.db.syncRemoteLibraryItems
+import com.metrolist.shared.db.withDatabaseTransaction
 import com.metrolist.shared.model.SongItem
 import com.metrolist.shared.playlist.LibraryBookmarkMutations
 import com.metrolist.shared.playlist.LibraryBookmarkSnapshot
@@ -68,9 +69,11 @@ object SongLibraryState {
                     }
                     requireCurrentSession()
                     val database = KoinPlatform.getKoin().get<MusicDatabase>()
-                    // setSongInLibrary takes the writer connection itself for saved songs (syncRemoteLibraryItems);
-                    // nesting it in withDatabaseTransaction deadlocks the single-permit writer pool.
-                    database.setSongInLibrary(song, saved, Clock.System.now().toLocalDateTime(TimeZone.UTC))
+                    database.withDatabaseTransaction {
+                        requireCurrentSession()
+                        database.setSongInLibrary(song, saved, Clock.System.now().toLocalDateTime(TimeZone.UTC))
+                        requireCurrentSession()
+                    }
                     requireCurrentSession()
                     LibraryBookmarkMutations.record(snapshot.accountKey, "song:${song.id}", saved)
                     YouTubeSyncState.succeeded("song-library:${song.id}")
