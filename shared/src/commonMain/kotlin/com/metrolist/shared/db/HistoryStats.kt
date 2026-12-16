@@ -189,10 +189,80 @@ internal val HISTORY_EXCLUSION_TRIGGERS: Map<String, String> =
             }
         }.toMap()
 
-// Serialises history-statistics calls so the exclusion rows rebuilt by one caller are the rows its own
-// read snapshot queries. Other writers are unaffected: the write transaction only prepares exclusions
+// Serialises history-statistics calls so one caller's exclusion rebuild cannot clear another caller's
+// exclusions mid-snapshot. Other writers are unaffected: the setup transaction only prepares exclusions
 // and the potentially slow statistics query runs afterwards on a read-only snapshot.
 private val historyStatsExclusionLock = Mutex()
+
+private const val HISTORY_STATS_SNAPSHOT_ATTEMPTS = 3
+
+private class HistoryStatsSnapshot<T>(
+    val value: T,
+)
+
+private fun historyStatBlocklist(): String {
+    val artists = BlockedContent.artists()
+    val songIds = BlockedContent.songIds()
+    return Json.encodeToString(listOf(Json.encodeToString(artists), Json.encodeToString(songIds.sorted())))
+}
+
+private fun isPreparedHistoryScopeValid(
+    preparedJson: String?,
+    blocklist: String,
+    sinceMs: Long,
+    untilMs: Long,
+): Boolean {
+    val prepared = preparedJson?.let { Json.decodeFromString<HistoryExclusionScope>(it) } ?: return false
+    return prepared.blocklist == blocklist && prepared.sinceMs <= sinceMs && prepared.untilMs >= untilMs
+}
+
+// Must run inside a write transaction owned by the caller.
+private suspend fun MusicDatabase.ensureHistoryStatExclusions(
+    sinceMs: Long,
+    untilMs: Long,
+) {
+    installHistoryExclusionInvalidation()
+    val artists = BlockedContent.artists()
+    val songIds = BlockedContent.songIds()
+    val blocklist = Json.encodeToString(listOf(Json.encodeToString(artists), Json.encodeToString(songIds.sorted())))
+    val prepared = dao().historyExclusionScope()?.let { Json.decodeFromString<HistoryExclusionScope>(it) }
+    if (prepared != null && prepared.blocklist == blocklist && prepared.sinceMs <= sinceMs && prepared.untilMs >= untilMs) {
+        return
+    }
+    val names = artists.map { it.name.trim() }.filter(String::isNotBlank)
+    val entries =
+        (
+            songIds.map { HistoryStatExclusion("song", it) } +
+                artists.map { HistoryStatExclusion("artist", it.id) }
+        ).toMutableList()
+    if (artists.isNotEmpty()) {
+        val blockedCredits =
+            artists
+                .map { it.id }
+                .chunked(500)
+                .flatMap { dao().historyBlockedArtistCredits(it, sinceMs, untilMs) }
+                .groupBy({ it.songId }, { it.name })
+        // Resolve distinct credits with Kotlin case folding; SQLite lower() only folds ASCII.
+        dao().historySnapshotCredits(sinceMs, untilMs).forEach { credit ->
+            val credits = credit.artistNamesJson?.let { Json.decodeFromString<List<String>>(it) } ?: listOf(credit.artists)
+            val key = credit.artistNamesJson ?: credit.artists
+            if (credits.any { candidate -> names.any { it.equals(candidate.trim(), ignoreCase = true) } }) {
+                entries += HistoryStatExclusion("snapshot-name:${credit.songId}", key)
+            }
+            if (credits.any { it in blockedCredits[credit.songId].orEmpty() }) {
+                entries += HistoryStatExclusion("snapshot-id:${credit.songId}", key)
+            }
+        }
+        dao().historyCatalogNames(sinceMs, untilMs).forEach { credit ->
+            if (names.any { it.equals(credit.artists.trim(), ignoreCase = true) }) {
+                entries += HistoryStatExclusion("catalog-name", credit.songId)
+            }
+        }
+    }
+    entries += HistoryStatExclusion("prepared", "scope", Json.encodeToString(HistoryExclusionScope(sinceMs, untilMs, blocklist)))
+    dao().clearHistoryStatExclusions()
+    entries.chunked(250).forEach { dao().insertHistoryStatExclusions(it) }
+}
 
 private suspend fun <T> MusicDatabase.withHistoryStatExclusions(
     sinceMs: Long = Long.MIN_VALUE,
@@ -200,53 +270,27 @@ private suspend fun <T> MusicDatabase.withHistoryStatExclusions(
     block: suspend () -> T,
 ): T =
     historyStatsExclusionLock.withLock {
-        withDatabaseTransaction {
-            installHistoryExclusionInvalidation()
-            val artists = BlockedContent.artists()
-            val songIds = BlockedContent.songIds()
-            val blocklist = Json.encodeToString(listOf(Json.encodeToString(artists), Json.encodeToString(songIds.sorted())))
-            val prepared = dao().historyExclusionScope()?.let { Json.decodeFromString<HistoryExclusionScope>(it) }
-            if (prepared != null && prepared.blocklist == blocklist && prepared.sinceMs <= sinceMs && prepared.untilMs >= untilMs) {
-                return@withDatabaseTransaction
-            }
-            val names = artists.map { it.name.trim() }.filter(String::isNotBlank)
-            val entries =
-                (
-                    songIds.map { HistoryStatExclusion("song", it) } +
-                        artists.map { HistoryStatExclusion("artist", it.id) }
-                ).toMutableList()
-            if (artists.isNotEmpty()) {
-                val blockedCredits =
-                    artists
-                        .map { it.id }
-                        .chunked(500)
-                        .flatMap { dao().historyBlockedArtistCredits(it, sinceMs, untilMs) }
-                        .groupBy({ it.songId }, { it.name })
-                // Resolve distinct credits with Kotlin case folding; SQLite lower() only folds ASCII.
-                dao().historySnapshotCredits(sinceMs, untilMs).forEach { credit ->
-                    val credits = credit.artistNamesJson?.let { Json.decodeFromString<List<String>>(it) } ?: listOf(credit.artists)
-                    val key = credit.artistNamesJson ?: credit.artists
-                    if (credits.any { candidate -> names.any { it.equals(candidate.trim(), ignoreCase = true) } }) {
-                        entries += HistoryStatExclusion("snapshot-name:${credit.songId}", key)
-                    }
-                    if (credits.any { it in blockedCredits[credit.songId].orEmpty() }) {
-                        entries += HistoryStatExclusion("snapshot-id:${credit.songId}", key)
+        repeat(HISTORY_STATS_SNAPSHOT_ATTEMPTS) {
+            withDatabaseTransaction { ensureHistoryStatExclusions(sinceMs, untilMs) }
+            val blocklist = historyStatBlocklist()
+            // Validate the prepared scope inside the snapshot: an unrelated writer (sync, playback)
+            // may have invalidated the prepared marker between the setup commit and this snapshot.
+            val snapshot =
+                withReadTransaction {
+                    if (isPreparedHistoryScopeValid(dao().historyExclusionScope(), blocklist, sinceMs, untilMs)) {
+                        HistoryStatsSnapshot(block())
+                    } else {
+                        null
                     }
                 }
-                dao().historyCatalogNames(sinceMs, untilMs).forEach { credit ->
-                    if (names.any { it.equals(credit.artists.trim(), ignoreCase = true) }) {
-                        entries += HistoryStatExclusion("catalog-name", credit.songId)
-                    }
-                }
-            }
-            entries += HistoryStatExclusion("prepared", "scope", Json.encodeToString(HistoryExclusionScope(sinceMs, untilMs, blocklist)))
-            dao().clearHistoryStatExclusions()
-            entries.chunked(250).forEach { dao().insertHistoryStatExclusions(it) }
+            if (snapshot != null) return@withLock snapshot.value
         }
-        // Statistics queries are read-only and can take tens of seconds on a large history. Running
-        // them in a read transaction after the commit keeps the single writer connection free for
-        // sync writes while all queries in block() still share one snapshot.
-        return withReadTransaction { block() }
+        // Writers kept invalidating the exclusions before the snapshot could start. Fall back to
+        // reading inside the write transaction, which excludes concurrent writers.
+        withDatabaseTransaction {
+            ensureHistoryStatExclusions(sinceMs, untilMs)
+            block()
+        }
     }
 
 private suspend fun MusicDatabase.statGroups(
