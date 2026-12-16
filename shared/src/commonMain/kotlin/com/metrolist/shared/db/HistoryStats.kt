@@ -190,9 +190,11 @@ private suspend fun <T> MusicDatabase.withHistoryStatExclusions(
     sinceMs: Long = Long.MIN_VALUE,
     untilMs: Long = Long.MAX_VALUE,
     block: suspend () -> T,
-): T =
-    withDatabaseTransaction {
-        installHistoryExclusionInvalidation()
+): T {
+    // installHistoryExclusionInvalidation takes the single writer connection itself; nesting it inside
+    // withWriteTransaction deadlocks the writer pool until its timeout, stalling every other write.
+    installHistoryExclusionInvalidation()
+    return withDatabaseTransaction {
         val artists = BlockedContent.artists()
         val songIds = BlockedContent.songIds()
         val blocklist = Json.encodeToString(listOf(Json.encodeToString(artists), Json.encodeToString(songIds.sorted())))
@@ -235,6 +237,7 @@ private suspend fun <T> MusicDatabase.withHistoryStatExclusions(
         entries.chunked(250).forEach { dao().insertHistoryStatExclusions(it) }
         block()
     }
+}
 
 private suspend fun MusicDatabase.statGroups(
     sinceMs: Long,
