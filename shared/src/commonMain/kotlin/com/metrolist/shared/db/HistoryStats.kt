@@ -194,13 +194,13 @@ private suspend fun <T> MusicDatabase.withHistoryStatExclusions(
     // installHistoryExclusionInvalidation takes the single writer connection itself; nesting it inside
     // withWriteTransaction deadlocks the writer pool until its timeout, stalling every other write.
     installHistoryExclusionInvalidation()
-    return withDatabaseTransaction {
+    withDatabaseTransaction {
         val artists = BlockedContent.artists()
         val songIds = BlockedContent.songIds()
         val blocklist = Json.encodeToString(listOf(Json.encodeToString(artists), Json.encodeToString(songIds.sorted())))
         val prepared = dao().historyExclusionScope()?.let { Json.decodeFromString<HistoryExclusionScope>(it) }
         if (prepared != null && prepared.blocklist == blocklist && prepared.sinceMs <= sinceMs && prepared.untilMs >= untilMs) {
-            return@withDatabaseTransaction block()
+            return@withDatabaseTransaction
         }
         val names = artists.map { it.name.trim() }.filter(String::isNotBlank)
         val entries =
@@ -235,8 +235,10 @@ private suspend fun <T> MusicDatabase.withHistoryStatExclusions(
         entries += HistoryStatExclusion("prepared", "scope", Json.encodeToString(HistoryExclusionScope(sinceMs, untilMs, blocklist)))
         dao().clearHistoryStatExclusions()
         entries.chunked(250).forEach { dao().insertHistoryStatExclusions(it) }
-        block()
     }
+    // Statistics queries are read-only and can take tens of seconds on a large history. Running them
+    // outside the write transaction keeps the single writer connection free for sync writes.
+    return block()
 }
 
 private suspend fun MusicDatabase.statGroups(
