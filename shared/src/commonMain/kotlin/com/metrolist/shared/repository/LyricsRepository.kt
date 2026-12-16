@@ -42,6 +42,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
@@ -456,12 +458,50 @@ class LyricsRepository(
         // Offline, provider requests only time out; keep what is saved and cache no miss.
         if (!isOnline()) return finalResult
 
-        for ((index, provider) in providers.withIndex()) {
-            currentCoroutineContext().ensureActive()
-            if (bestTimingKind >= preferredTiming && index >= bestProviderIndex) continue
-            val fetch = fetchProviderLyrics(lookupVideoId, title, artist, duration, album, provider, isVideoContext = isVideoContext)
-            acceptFetch(fetch, index)
-            if (bestTimingKind >= preferredTiming && index >= bestProviderIndex) break
+        // Fetch the remaining providers concurrently. Sequentially, one slow provider (Lyprio allows 50 s)
+        // holds every later one behind it, so lyrics could appear minutes into a song.
+        val pending =
+            providers.indices
+                .filterNot { bestTimingKind >= preferredTiming && it >= bestProviderIndex }
+                .toMutableSet()
+        if (pending.isNotEmpty()) {
+            coroutineScope {
+                val scope = this
+                val results = Channel<Pair<Int, ProviderLyricsFetch>>(Channel.UNLIMITED)
+                val jobs =
+                    pending.associateWith { index ->
+                        scope.launch {
+                            val fetch =
+                                fetchProviderLyrics(
+                                    lookupVideoId,
+                                    title,
+                                    artist,
+                                    duration,
+                                    album,
+                                    providers[index],
+                                    isVideoContext = isVideoContext,
+                                )
+                            results.trySend(index to fetch)
+                        }
+                    }
+                try {
+                    while (pending.isNotEmpty()) {
+                        val (index, fetch) = results.receive()
+                        pending.remove(index)
+                        acceptFetch(fetch, index)
+                        if (bestTimingKind >= preferredTiming) {
+                            // Lower-priority providers cannot beat a preferred result; higher-priority
+                            // ones still in flight may, so only the obsolete ones are cancelled.
+                            val obsolete = pending.filter { it >= bestProviderIndex }
+                            obsolete.forEach { jobs[it]?.cancel() }
+                            pending.removeAll(obsolete.toSet())
+                        }
+                    }
+                } finally {
+                    jobs.values.forEach { it.cancel() }
+                    results.cancel()
+                }
+            }
         }
 
         val selectedResult = finalResult
