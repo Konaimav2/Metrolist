@@ -206,6 +206,7 @@ class PlayerViewModel(
     private val gradientColorsCache = linkedMapOf<String, PlayerArtworkColors>()
     private var lastProcessedSongId: String? = null
     private var lyricsFetchJob: Job? = null
+    private var lyricsTranslationJob: Job? = null
     private val animatedCoverFetch = CanvasFetchRequest(viewModelScope)
     private val musicVideoCanvasFetch = CanvasFetchRequest(viewModelScope)
     private val canvasVisible = MutableStateFlow(false)
@@ -239,6 +240,7 @@ class PlayerViewModel(
                 counterpartFetchJob?.cancel()
                 albumFetchJob?.cancel()
                 retimeLyricsJob?.cancel()
+                lyricsTranslationJob?.cancel()
                 lyricsRequestId++
                 lyricsRequestKey = null
             }
@@ -1436,6 +1438,7 @@ class PlayerViewModel(
         val previousRetimeJob = retimeLyricsJob
         previousFetchJob?.cancel()
         previousRetimeJob?.cancel()
+        lyricsTranslationJob?.cancel()
         _uiState.value =
             _uiState.value.copy(
                 lyricsQueryTitle = title,
@@ -1569,15 +1572,7 @@ class PlayerViewModel(
                     }
                     if (parsedLyrics.isEmpty()) return@launch
 
-                    val enrichedLyrics = enrichLyrics(songId, parsedLyrics, requestId, forceAiTranslation)
-                    if (!isCurrentLyricsRequest(songId, requestId)) return@launch
-                    if (enrichedLyrics != parsedLyrics && !_uiState.value.mvLyricsRetimed) {
-                        _uiState.value =
-                            _uiState.value.copy(
-                                lyrics = enrichedLyrics,
-                            )
-                    }
-
+                    launchLyricsTranslation(songId, requestId, forceAiTranslation)
                     retimeLyricsIfVideoModeActive(songId, forceAiTranslation, requestId, skipCache)
                 } finally {
                     if (isCurrentLyricsRequest(songId, requestId)) {
@@ -1598,6 +1593,7 @@ class PlayerViewModel(
         val previousRetimeJob = retimeLyricsJob
         previousFetchJob?.cancel()
         previousRetimeJob?.cancel()
+        lyricsTranslationJob?.cancel()
         _uiState.value = state.copy(manualAiTranslationEnabled = enabled, lyricsTranslationProgress = LyricsTranslationProgress())
         lyricsFetchJob =
             viewModelScope.launch {
@@ -1655,7 +1651,7 @@ class PlayerViewModel(
                             } ?: return@launch
                         val parsedLyrics = lyricsDoc.lines
                         val enrichedLyrics =
-                            enrichLyrics(songId, parsedLyrics, requestId, forceAiTranslation)
+                            enrichLyrics(songId, parsedLyrics, requestId, forceAiTranslation, allowRemoteTranslation = false)
                         currentCoroutineContext().ensureActive()
                         if (isCurrentLyricsRequest(songId, requestId)) {
                             _uiState.value =
@@ -1668,6 +1664,7 @@ class PlayerViewModel(
                                         lyricsDoc.song.songwriters.takeIf { it.isNotEmpty() } ?: _uiState.value.lyricsSongwriters,
                                     mvLyricsRetimed = false,
                                 )
+                            launchLyricsTranslation(songId, requestId, forceAiTranslation)
                         }
                     }
             }
@@ -1732,7 +1729,8 @@ class PlayerViewModel(
                             prefersLyrics(videoLyrics, LyricsWithProvider(rawLyrics, _uiState.value.rawLyricsProvider.orEmpty()))
                     )
                 ) {
-                    val enrichedVideoLyrics = enrichLyrics(songId, videoLyricsDoc.lines, requestId, forceAiTranslation)
+                    val enrichedVideoLyrics =
+                        enrichLyrics(songId, videoLyricsDoc.lines, requestId, forceAiTranslation, allowRemoteTranslation = false)
                     currentCoroutineContext().ensureActive()
                     if (isCurrentLyricsRequest(songId, requestId)) {
                         _uiState.value =
@@ -1745,6 +1743,7 @@ class PlayerViewModel(
                                 lyricsMeta = videoLyricsDoc.meta,
                                 mvLyricsRetimed = true,
                             )
+                        launchLyricsTranslation(songId, requestId, forceAiTranslation)
                     }
                     Logger.d(TAG, "[LyricsRetimer] using video-specific lyrics from ${videoLyrics.provider} for $videoId")
                     return@launch
@@ -1805,7 +1804,8 @@ class PlayerViewModel(
             TAG,
             "[LyricsRetimer] successfully retimed ${retimedDoc.lines.size} lines for $songId",
         )
-        val enrichedRetimed = enrichLyrics(songId, retimedDoc.lines, requestId, forceAiTranslation)
+        val enrichedRetimed =
+            enrichLyrics(songId, retimedDoc.lines, requestId, forceAiTranslation, allowRemoteTranslation = false)
         currentCoroutineContext().ensureActive()
         if (isCurrentLyricsRequest(songId, requestId)) {
             _uiState.value =
@@ -1817,6 +1817,7 @@ class PlayerViewModel(
                         retimedDoc.song.songwriters.takeIf { it.isNotEmpty() } ?: _uiState.value.lyricsSongwriters,
                     mvLyricsRetimed = true,
                 )
+            launchLyricsTranslation(songId, requestId, forceAiTranslation)
         }
     }
 
@@ -1870,6 +1871,7 @@ class PlayerViewModel(
         val previousRetimeJob = retimeLyricsJob
         previousFetchJob?.cancel()
         previousRetimeJob?.cancel()
+        lyricsTranslationJob?.cancel()
         _uiState.value.lyricsProviderSearch?.cancel()
         _uiState.value =
             _uiState.value.copy(
@@ -1914,12 +1916,36 @@ class PlayerViewModel(
                         }
                     }
                 }
-                val enriched = enrichLyrics(songId, parsed, requestId)
-                if (!isCurrentLyricsRequest(songId, requestId)) return@launch
-                if (enriched != parsed) {
-                    _uiState.value = _uiState.value.copy(lyrics = enriched)
-                }
+                launchLyricsTranslation(songId, requestId)
                 retimeLyricsIfVideoModeActive(songId, requestId = requestId)
+            }
+    }
+
+    // AI translation runs in its own job so a slow or failing provider never holds the lyrics fetch
+    // job, the next track's fetch or the loading state. The result is applied when it arrives.
+    private fun launchLyricsTranslation(
+        songId: String,
+        requestId: Long,
+        forceAiTranslation: Boolean = _uiState.value.manualAiTranslationEnabled,
+    ) {
+        lyricsTranslationJob?.cancel()
+        val entries = _uiState.value.lyrics
+        if (entries.isEmpty()) return
+        lyricsTranslationJob =
+            viewModelScope.launch {
+                if (!isCurrentLyricsRequest(songId, requestId)) return@launch
+                try {
+                    val enriched = enrichLyrics(songId, entries, requestId, forceAiTranslation)
+                    if (isCurrentLyricsRequest(songId, requestId) &&
+                        _uiState.value.lyrics === entries && enriched != entries
+                    ) {
+                        _uiState.value = _uiState.value.copy(lyrics = enriched)
+                    }
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    Logger.w(TAG, "Lyrics translation failed: ${error::class.simpleName}")
+                }
             }
     }
 
@@ -2014,6 +2040,7 @@ class PlayerViewModel(
         val previousRetimeJob = retimeLyricsJob
         previousFetchJob?.cancel()
         previousRetimeJob?.cancel()
+        lyricsTranslationJob?.cancel()
         _uiState.value = _uiState.value.copy(isLyricsLoading = false, lyricsTranslationProgress = LyricsTranslationProgress())
         lyricsFetchJob =
             viewModelScope.launch {
@@ -2052,11 +2079,7 @@ class PlayerViewModel(
                         }
                     }
                 }
-                val enriched = enrichLyrics(songId, parsed, requestId)
-                if (!isCurrentLyricsRequest(songId, requestId)) return@launch
-                if (enriched != parsed) {
-                    _uiState.value = _uiState.value.copy(lyrics = enriched)
-                }
+                launchLyricsTranslation(songId, requestId)
                 retimeLyricsIfVideoModeActive(songId, requestId = requestId)
             }
     }

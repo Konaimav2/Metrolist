@@ -82,6 +82,7 @@ open class DesktopLyricsState internal constructor(
 
     private var lyricsFetchJob: Job? = null
     private var lyricsRetimingJob: Job? = null
+    private var lyricsTranslationJob: Job? = null
     private val lyricsOffsetWrites =
         DesktopLyricsOffsetWrites(scope) { videoId, offset ->
             withContext(Dispatchers.IO) { lyricsRepository.setLyricsOffset(videoId, offset) }
@@ -138,6 +139,7 @@ open class DesktopLyricsState internal constructor(
         lyricsFetchJob?.cancel()
         providerSearch?.cancel()
         lyricsRetimingJob?.cancel()
+        lyricsTranslationJob?.cancel()
         currentLyrics = null
         currentLyricsAgents = emptyMap()
         currentLyricsSongwriters = emptyList()
@@ -217,6 +219,7 @@ open class DesktopLyricsState internal constructor(
         previousFetchJob?.cancel()
         providerSearch?.cancel()
         previousRetimeJob?.cancel()
+        lyricsTranslationJob?.cancel()
         val keepCurrentLyrics = skipCache && currentLyricsSongId == song.id && currentLyricsEntries.isNotEmpty()
         if (!keepCurrentLyrics) {
             currentLyrics = null
@@ -348,7 +351,6 @@ open class DesktopLyricsState internal constructor(
 
                     val document = publishLyrics(result)
                     if (cacheOnly) return@launch
-                    val parsed = document?.lines ?: withContext(Dispatchers.Default) { LyricsUtils.parseLyrics(result.lyrics) }
                     val mlxSongwriters = document?.song?.songwriters.orEmpty()
                     if (currentTrack()?.id != song.id || requestId != lyricsRequestId) return@launch
 
@@ -361,9 +363,6 @@ open class DesktopLyricsState internal constructor(
                         }
                     }
 
-                    val enriched = enrichLyrics(song.id, parsed, requestId)
-                    if (currentTrack()?.id != song.id || requestId != lyricsRequestId) return@launch
-                    if (enriched != parsed && !mvLyricsRetimed) currentLyricsEntries = enriched
                     Logger.i(
                         "LyricsRetimer",
                         "fetchLyrics loaded lyrics for songId=${song.id}: isVideoContext=$isVideoContext " +
@@ -409,7 +408,7 @@ open class DesktopLyricsState internal constructor(
                                 "fetchLyrics: Retiming succeeded (${retimedDoc.lines.size} lines retimed). Updating currentLyricsEntries.",
                             )
                             val enrichedRetimed =
-                                enrichLyrics(song.id, retimedDoc.lines, requestId)
+                                enrichLyrics(song.id, retimedDoc.lines, requestId, allowRemoteTranslation = false)
                             if (!isCurrentLyricsTiming(song, requestId, timingGeneration, videoMode = true)) return@launch
                             currentLyricsEntries = enrichedRetimed
                             currentLyricsAgents = retimedDoc.agents
@@ -422,6 +421,7 @@ open class DesktopLyricsState internal constructor(
                             )
                         }
                     }
+                    translateInBackground(song.id, requestId)
                 } catch (error: Exception) {
                     if (error is CancellationException) throw error
                     Logger.w("LyricsState", "Lyrics lookup failed: ${error::class.simpleName}")
@@ -473,6 +473,7 @@ open class DesktopLyricsState internal constructor(
         val previousRetimeJob = lyricsRetimingJob
         previousFetchJob?.cancel()
         previousRetimeJob?.cancel()
+        lyricsTranslationJob?.cancel()
         providerSearch?.cancel()
         isLyricsLoading = true
         translationProgress = LyricsTranslationProgress()
@@ -506,9 +507,7 @@ open class DesktopLyricsState internal constructor(
                             }
                         }
                     }
-                    val enriched = enrichLyrics(song.id, parsed, requestId)
-                    if (currentTrack()?.id != song.id || requestId != lyricsRequestId) return@launch
-                    if (enriched != parsed) currentLyricsEntries = enriched
+                    translateInBackground(song.id, requestId)
                     retimeCurrentLyricsIfPossible()
                 } catch (error: CancellationException) {
                     throw error
@@ -546,6 +545,7 @@ open class DesktopLyricsState internal constructor(
         val previousRetimeJob = lyricsRetimingJob
         previousFetchJob?.cancel()
         previousRetimeJob?.cancel()
+        lyricsTranslationJob?.cancel()
         isLyricsLoading = false
         translationProgress = LyricsTranslationProgress()
         manualAiTranslationEnabled = false
@@ -567,9 +567,7 @@ open class DesktopLyricsState internal constructor(
                 currentLyricsEntries = parsed
                 currentLyricsProvider = USER_LYRICS_PROVIDER
                 mvLyricsRetimed = false
-                val enriched = enrichLyrics(song.id, parsed, requestId)
-                if (currentTrack()?.id != song.id || requestId != lyricsRequestId) return@launch
-                if (enriched != parsed) currentLyricsEntries = enriched
+                translateInBackground(song.id, requestId)
                 retimeCurrentLyricsIfPossible()
             }
     }
@@ -583,6 +581,7 @@ open class DesktopLyricsState internal constructor(
         val previousRetimeJob = lyricsRetimingJob
         previousFetchJob?.cancel()
         previousRetimeJob?.cancel()
+        lyricsTranslationJob?.cancel()
         lyricsRequestCacheOnly = false
         manualAiTranslationEnabled = enabled
         translationProgress = LyricsTranslationProgress()
@@ -639,6 +638,30 @@ open class DesktopLyricsState internal constructor(
         }
     }
 
+    // AI translation runs in its own job so a slow or failing provider never holds the lyrics fetch
+    // job, the next track's fetch or the loading state. The result is applied when it arrives.
+    private fun translateInBackground(songId: String, requestId: Long) {
+        lyricsTranslationJob?.cancel()
+        val entries = currentLyricsEntries
+        if (entries.isEmpty()) return
+        lyricsTranslationJob =
+            scope.launch {
+                if (currentTrack()?.id != songId || requestId != lyricsRequestId) return@launch
+                try {
+                    val enriched = enrichLyrics(songId, entries, requestId)
+                    if (currentTrack()?.id == songId && requestId == lyricsRequestId &&
+                        currentLyricsEntries === entries && enriched != entries
+                    ) {
+                        currentLyricsEntries = enriched
+                    }
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    Logger.w("LyricsState", "Lyrics translation failed: ${error::class.simpleName}")
+                }
+            }
+    }
+
     fun retimeCurrentLyricsIfPossible() {
         if (lyricsRequestCacheOnly) return
         val song =
@@ -686,12 +709,13 @@ open class DesktopLyricsState internal constructor(
                         null
                     }
                 if (retimedDoc != null && isCurrentLyricsTiming(song, requestId, timingGeneration, videoMode = true)) {
-                    val enriched = enrichLyrics(songId, retimedDoc.lines, requestId)
+                    val enriched = enrichLyrics(songId, retimedDoc.lines, requestId, allowRemoteTranslation = false)
                     if (isCurrentLyricsTiming(song, requestId, timingGeneration, videoMode = true)) {
                         currentLyricsEntries = enriched
                         currentLyricsAgents = retimedDoc.agents
                         currentLyricsSongwriters = retimedDoc.song.songwriters.takeIf { it.isNotEmpty() } ?: currentLyricsSongwriters
                         mvLyricsRetimed = true
+                        translateInBackground(songId, requestId)
                     }
                 }
             }
@@ -710,12 +734,13 @@ open class DesktopLyricsState internal constructor(
         lyricsRetimingJob =
             scope.launch {
                 val document = withContext(Dispatchers.Default) { LyricsUtils.parseMlxDocument(rawLyricsText) } ?: return@launch
-                val enriched = enrichLyrics(songId, document.lines, requestId)
+                val enriched = enrichLyrics(songId, document.lines, requestId, allowRemoteTranslation = false)
                 if (isCurrentLyricsTiming(song, requestId, timingGeneration, videoMode = false)) {
                     currentLyricsEntries = enriched
                     currentLyricsAgents = document.agents
                     currentLyricsSongwriters = document.song.songwriters.takeIf { it.isNotEmpty() } ?: currentLyricsSongwriters
                     mvLyricsRetimed = false
+                    translateInBackground(songId, requestId)
                 }
             }
     }
